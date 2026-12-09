@@ -587,6 +587,32 @@ $guionDeteccion = {
     function Escribir([string]$m) {
         try { Add-Content -LiteralPath $d.Log -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch { }
     }
+    function Reparar-OrigenesRemoto([int]$Paso) {
+        # Reparacion escalonada de los origenes de winget dentro de la
+        # deteccion en segundo plano (mismos pasos que en la instalacion).
+        if ($Paso -eq 1) {
+            Escribir 'Origenes de winget danados (0x8a15000f). Reparacion 1/2: source reset.'
+            $reset = (& $d.Winget source reset --force 2>&1 | Out-String)
+            Escribir ('source reset: ' + $reset.Trim())
+        } elseif ($Paso -eq 2) {
+            Escribir 'Origenes de winget danados (0x8a15000f). Reparacion 2/2: reinstalar el paquete de datos del origen desde el CDN.'
+            $origen = Join-Path ([IO.Path]::GetTempPath()) 'WingetSource.msix'
+            try {
+                try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+                $cliente = New-Object System.Net.WebClient
+                $cliente.Headers.Add('User-Agent', 'FGTech-Instalador-Actualizador')
+                try { $cliente.DownloadFile('https://cdn.winget.microsoft.com/cache/source.msix', $origen) } finally { $cliente.Dispose() }
+                Add-AppxPackage -Path $origen -ErrorAction Stop
+                Escribir 'Paquete de datos del origen registrado.'
+            } catch {
+                Escribir ('ERROR al reinstalar el paquete de datos del origen: ' + ($_ | Out-String).Trim())
+            } finally {
+                Remove-Item -LiteralPath $origen -Force -ErrorAction SilentlyContinue
+            }
+            $upd = (& $d.Winget source update --name winget 2>&1 | Out-String)
+            Escribir ('source update: ' + $upd.Trim())
+        }
+    }
     $estados = @{}
     foreach ($a in $d.Catalogo) { $estados[$a.Id] = $false }
 
@@ -595,6 +621,10 @@ $guionDeteccion = {
     if ($d.Winget) {
         try {
             $salida = (& $d.Winget list --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+            for ($pasoOrigenes = 1; $pasoOrigenes -le 2 -and $salida -match '(?i)0x8a15000f|source reset'; $pasoOrigenes++) {
+                Reparar-OrigenesRemoto $pasoOrigenes
+                $salida = (& $d.Winget list --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+            }
             foreach ($a in $d.Catalogo) {
                 if ($a.Especial) { continue }
                 $patronId = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)'
@@ -648,6 +678,10 @@ $guionDeteccion = {
     if ($d.Winget) {
         try {
             $mejoras = (& $d.Winget upgrade --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+            for ($pasoOrigenes = 1; $pasoOrigenes -le 2 -and $mejoras -match '(?i)0x8a15000f|source reset'; $pasoOrigenes++) {
+                Reparar-OrigenesRemoto $pasoOrigenes
+                $mejoras = (& $d.Winget upgrade --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+            }
             foreach ($a in $d.Catalogo) {
                 if ($a.Especial) { continue }
                 $patronId = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)'
@@ -921,6 +955,8 @@ $script:Cola = New-Object 'System.Collections.Generic.Queue[object]'
 $script:EnCurso = $false
 $script:ProcesoActual = $null
 $script:AppActual = $null
+$script:AppReintento = $null
+$script:OrigenesPaso = 0
 $script:IndiceActual = 0
 $script:TotalTrabajos = 0
 $script:Fallos = New-Object 'System.Collections.Generic.List[string]'
@@ -937,8 +973,93 @@ function Habilitar-Controles([bool]$Habilitar) {
     $tabs.Enabled = $Habilitar
 }
 
+function Ejecutar-WingetEsperando([string[]]$Argumentos, [int]$TopeMs) {
+    # Ejecuta winget sin ventana y espera su fin con un tope de tiempo. Usa
+    # ProcessStartInfo con UseShellExecute = $false porque Start-Process (que
+    # pasa por ShellExecute) no entrega el ExitCode de los alias de
+    # aplicaciones empaquetadas: sale $null y el resultado quedaria vacio.
+    $proceso = $null
+    $codigo = -1
+    $salidaTexto = ''
+    $errorTexto = ''
+    try {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $script:WingetExe
+        $info.Arguments = ($Argumentos -join ' ')
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $proceso = [System.Diagnostics.Process]::Start($info)
+        $tareaSalida = $proceso.StandardOutput.ReadToEndAsync()
+        $tareaError = $proceso.StandardError.ReadToEndAsync()
+        if ($proceso.WaitForExit($TopeMs)) {
+            $codigo = $proceso.ExitCode
+        } else {
+            try { $proceso.Kill() } catch { }
+            Escribir-Log "winget $($Argumentos -join ' ') supero el tope de tiempo y fue cancelado."
+        }
+        try { $salidaTexto = $tareaSalida.Result.Trim() } catch { }
+        try { $errorTexto = $tareaError.Result.Trim() } catch { }
+    } catch {
+        Escribir-Log "ERROR al ejecutar winget $($Argumentos -join ' '): $($_.Exception.Message)"
+    } finally {
+        if ($proceso) { $proceso.Dispose() }
+    }
+    if ($salidaTexto) { Escribir-Log ("winget $($Argumentos -join ' ') (salida): " + $salidaTexto.Substring(0, [Math]::Min(400, $salidaTexto.Length))) }
+    if ($errorTexto) { Escribir-Log ("winget $($Argumentos -join ' ') (errores): " + $errorTexto.Substring(0, [Math]::Min(400, $errorTexto.Length))) }
+    return $codigo
+}
+
+function Reparar-OrigenesWinget([int]$Paso) {
+    # Reparacion escalonada del error 0x8a15000f ("Faltan los datos requeridos
+    # por el origen"): el paquete de datos del origen winget no puede abrirse
+    # para este usuario. Paso 1: restablecer los origenes (source reset
+    # --force). Paso 2: reinstalar directamente el paquete de datos del origen
+    # descargandolo del CDN oficial, solucion documentada cuando el reset no
+    # basta. Si aun asi falla, la causa suele ser de red: DNS hacia
+    # cdn.winget.microsoft.com, inspeccion SSL del firewall o una politica
+    # (BlockNonAdminUserInstall).
+    if (-not $script:WingetExe) { return }
+    if ($Paso -eq 1) {
+        $lblEstado.Text = 'Reparando los origenes de winget (source reset)...'
+        $form.Refresh()
+        Escribir-Log 'Reparacion 1/2: ejecutando "winget source reset --force".'
+        $codigo = Ejecutar-WingetEsperando @('source', 'reset', '--force') 120000
+        Escribir-Log "winget source reset --force termino con codigo $codigo."
+    } elseif ($Paso -eq 2) {
+        $lblEstado.Text = 'Reinstalando el paquete de datos del origen de winget (CDN)...'
+        $form.Refresh()
+        $origen = Join-Path ([IO.Path]::GetTempPath()) 'WingetSource.msix'
+        Escribir-Log 'Reparacion 2/2: descargando el paquete de datos del origen desde cdn.winget.microsoft.com.'
+        try {
+            try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+            $cliente = New-Object System.Net.WebClient
+            $cliente.Headers.Add('User-Agent', 'FGTech-Instalador-Actualizador')
+            try { $cliente.DownloadFile('https://cdn.winget.microsoft.com/cache/source.msix', $origen) } finally { $cliente.Dispose() }
+            $tamano = 0
+            try { $tamano = (Get-Item -LiteralPath $origen).Length } catch { }
+            Escribir-Log "Paquete de datos descargado ($tamano bytes). Registrandolo para este usuario."
+            Add-AppxPackage -Path $origen -ErrorAction Stop
+            Escribir-Log 'Paquete de datos del origen registrado (Add-AppxPackage).'
+        } catch {
+            Escribir-Log "ERROR al reinstalar el paquete de datos del origen: $($_.Exception.Message)"
+        } finally {
+            Remove-Item -LiteralPath $origen -Force -ErrorAction SilentlyContinue
+        }
+        $codigoUpdate = Ejecutar-WingetEsperando @('source', 'update', '--name', 'winget') 180000
+        Escribir-Log "winget source update termino con codigo $codigoUpdate."
+    }
+}
+
 function Lanzar-Siguiente {
-    if ($script:Cola.Count -eq 0) {
+    if ($script:AppReintento) {
+        # La app anterior fallo por origenes de winget danados: se reintenta
+        # tras la reparacion, sin gastar un puesto nuevo del progreso.
+        $script:AppActual = $script:AppReintento
+        $script:AppReintento = $null
+        $lblEstado.Text = "Reintentando $($script:AppActual.Nombre) tras reparar los origenes de winget..."
+    } elseif ($script:Cola.Count -eq 0) {
         $timer.Stop()
         $script:EnCurso = $false
         Habilitar-Controles $true
@@ -950,11 +1071,11 @@ function Lanzar-Siguiente {
             $(if ($script:Fallos.Count -eq 0) { 'Information' } else { 'Warning' })
         ) | Out-Null
         return
+    } else {
+        $script:AppActual = $script:Cola.Dequeue()
+        $script:IndiceActual++
+        $lblEstado.Text = "[$($script:IndiceActual)/$($script:TotalTrabajos)] Instalando $($script:AppActual.Nombre)..."
     }
-
-    $script:AppActual = $script:Cola.Dequeue()
-    $script:IndiceActual++
-    $lblEstado.Text = "[$($script:IndiceActual)/$($script:TotalTrabajos)] Instalando $($script:AppActual.Nombre)..."
     Escribir-Log "INICIO: $($script:AppActual.Nombre) [$($script:AppActual.Id)]"
 
     $nombreFichero = ($script:AppActual.Id -replace '[^a-zA-Z0-9_.-]', '_')
@@ -1013,9 +1134,17 @@ if ($feature.State -ne 'Enabled') {
             $argumentos = "install --id $($script:AppActual.Id) --exact --source winget --silent --accept-package-agreements --accept-source-agreements --disable-interactivity"
         }
 
-        $script:ProcesoActual = Start-Process -FilePath $ejecutable -ArgumentList $argumentos `
-            -RedirectStandardOutput $script:SalidaActual -RedirectStandardError $script:ErrorActual `
-            -WindowStyle Hidden -PassThru -ErrorAction Stop
+        # Lanzamiento sin ventana con codigo de salida legible: Start-Process
+        # (ShellExecute) no entrega el ExitCode de los alias de apps
+        # empaquetadas (sale $null), asi que se lanza cmd.exe como envoltorio
+        # con UseShellExecute = $false y la salida de winget redirigida por el
+        # propio cmd a los ficheros de log de cada aplicacion.
+        $envoltorio = New-Object System.Diagnostics.ProcessStartInfo
+        $envoltorio.FileName = (Join-Path $env:WinDir 'System32\cmd.exe')
+        $envoltorio.Arguments = '/c ""' + $ejecutable + '" ' + $argumentos + ' > "' + $script:SalidaActual + '" 2> "' + $script:ErrorActual + '""'
+        $envoltorio.UseShellExecute = $false
+        $envoltorio.CreateNoWindow = $true
+        $script:ProcesoActual = [System.Diagnostics.Process]::Start($envoltorio)
     }
     catch {
         $mensaje = "$($script:AppActual.Nombre): $($_.Exception.Message)"
@@ -1041,9 +1170,27 @@ $timer.Add_Tick({
             if (Test-Path -LiteralPath $script:ErrorActual) {
                 $detalle = ((Get-Content -LiteralPath $script:ErrorActual -Tail 4 -ErrorAction SilentlyContinue) -join ' ')
             }
-            $mensaje = "$($script:AppActual.Nombre): codigo $codigo. $detalle"
-            $script:Fallos.Add($mensaje)
-            Escribir-Log "ERROR: $mensaje"
+            # Fallo por origenes de winget danados (0x8a15000f, "Faltan los
+            # datos requeridos por el origen"): se reparan una sola vez y se
+            # reintenta la misma aplicacion.
+            $textoFallo = $detalle
+            if (Test-Path -LiteralPath $script:SalidaActual) {
+                $textoFallo += ' ' + ((Get-Content -LiteralPath $script:SalidaActual -Tail 20 -ErrorAction SilentlyContinue) -join ' ')
+            }
+            if ($textoFallo -match '(?i)0x8a15000f|source reset' -and $script:OrigenesPaso -lt 2) {
+                $script:OrigenesPaso++
+                Escribir-Log "ADVERTENCIA: $($script:AppActual.Nombre) fallo por los origenes de winget (0x8a15000f). Detalle: $detalle"
+                Reparar-OrigenesWinget $script:OrigenesPaso
+                $script:AppReintento = $script:AppActual
+            } elseif ($textoFallo -match '(?i)0x8a15000f|source reset') {
+                $mensaje = "$($script:AppActual.Nombre): codigo $codigo. $detalle. El origen de winget sigue sin datos tras las dos reparaciones (0x8a15000f). Comprueba la red y el DNS hacia cdn.winget.microsoft.com, la inspeccion SSL del firewall o la politica BlockNonAdminUserInstall."
+                $script:Fallos.Add($mensaje)
+                Escribir-Log "ERROR: $mensaje"
+            } else {
+                $mensaje = "$($script:AppActual.Nombre): codigo $codigo. $detalle"
+                $script:Fallos.Add($mensaje)
+                Escribir-Log "ERROR: $mensaje"
+            }
         }
         $script:ProcesoActual.Dispose()
         $script:ProcesoActual = $null
@@ -1153,6 +1300,8 @@ $btnInstalar.Add_Click({
     $script:Cola.Clear()
     foreach ($app in $pendientes) { $script:Cola.Enqueue($app) }
     $script:Fallos.Clear()
+    $script:OrigenesPaso = 0
+    $script:AppReintento = $null
     $script:IndiceActual = 0
     $script:TotalTrabajos = $pendientes.Count
     $script:EnCurso = $true
