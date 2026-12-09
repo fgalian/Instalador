@@ -77,41 +77,297 @@ function Escribir-Log([string]$Mensaje) {
 }
 
 function Actualizar-Winget {
+    # Solo comprueba si winget.exe ya esta disponible: el registro de App
+    # Installer, si hace falta, se gestiona en segundo plano aparte.
     $comando = Get-Command winget.exe -ErrorAction SilentlyContinue
-    if (-not $comando) {
-        try {
-            Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop
-        } catch {
-            Escribir-Log "No se pudo registrar App Installer: $($_.Exception.Message)"
-        }
-        $comando = Get-Command winget.exe -ErrorAction SilentlyContinue
-    }
-
     $script:WingetExe = if ($comando) { $comando.Source } else { $null }
     return [bool]$script:WingetExe
 }
 
-Actualizar-Winget | Out-Null
+# Registro de App Installer en segundo plano: lanza un proceso oculto y sondea
+# su fin con un temporizador, de forma que la ventana no queda bloqueada.
+$script:ProcesoWinget = $null
+$timerWinget = New-Object System.Windows.Forms.Timer
+$timerWinget.Interval = 1500
 
-function Obtener-Instalados {
-    $ids = @{}
-    $nombres = @()
+function Lanzar-RegistroWinget {
+    if ($script:ProcesoWinget) {
+        $script:ProcesoWinget.Refresh()
+        if (-not $script:ProcesoWinget.HasExited) { return }
+    }
+    $comando = "`$ErrorActionPreference = 'Stop'; Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe"
+    $bytes = [System.Text.Encoding]::Unicode.GetBytes($comando)
+    $codificado = [Convert]::ToBase64String($bytes)
+    try {
+        $script:ProcesoWinget = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') `
+            -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $codificado" `
+            -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $lblEstado.Text = 'Registrando App Installer (winget) en segundo plano...'
+        $timerWinget.Start()
+        Escribir-Log 'Winget no disponible. Registro de App Installer lanzado en segundo plano.'
+    } catch {
+        Escribir-Log "No se pudo lanzar el registro de App Installer: $($_.Exception.Message)"
+    }
+}
+
+$timerWinget.Add_Tick({
+    if ($null -eq $script:ProcesoWinget) { $timerWinget.Stop(); return }
+    $script:ProcesoWinget.Refresh()
+    if (-not $script:ProcesoWinget.HasExited) { return }
+    $codigo = $script:ProcesoWinget.ExitCode
+    $script:ProcesoWinget.Dispose()
+    $script:ProcesoWinget = $null
+    $timerWinget.Stop()
+    $disponible = Actualizar-Winget
+    $btnWinget.Visible = -not $disponible
+    if ($disponible) {
+        Escribir-Log 'App Installer (winget) registrado.'
+        $lblEstado.Text = 'App Installer (winget) preparado.'
+        if (-not $script:EnCurso) { Iniciar-Deteccion 'Tras registrar winget' }
+    } else {
+        Escribir-Log "El registro de App Installer termino con codigo $codigo."
+        if (-not $script:EnCurso) { $lblEstado.Text = 'No se pudo preparar winget. Usa el boton "Instalar winget".' }
+    }
+})
+
+# Deteccion rapida al arrancar: el registro de winget, si falta, se lanza en
+# segundo plano al final del arranque (Lanzar-RegistroWinget).
+
+# --- Actualizador automatico ---------------------------------------------
+# La version oficial se consulta en la API de GitHub (releases/latest).
+# Si el tag del ultimo release es mas nuevo que $Version, ofrece descargar
+# el zip de ese tag y reemplazar este script y instalar.bat por los del
+# repositorio. Para publicar una version: actualizar $Version, subir los
+# cambios y crear un release con el tag "v<Version>" (ej. v0.2.20261209).
+$Version = '0.2.20261209'
+$RepoPropietario = 'fgalian'
+$RepoNombre = 'Instalador'
+$ApiReleases = "https://api.github.com/repos/$RepoPropietario/$RepoNombre/releases/latest"
+$UrlZipTags = "https://github.com/$RepoPropietario/$RepoNombre/archive/refs/tags/{0}.zip"
+$FicherosActualizables = @('InstaladorSoftware.ps1', 'instalar.bat')
+
+function Obtener-ClienteWeb {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    $cliente = New-Object System.Net.WebClient
+    $cliente.Headers.Add('User-Agent', 'FGTech-Instalador-Actualizador')
+    return $cliente
+}
+
+function Extraer-TagVersion([string]$Tag) {
+    if ($Tag -match '^[vV]?\s*(\d+(\.\d+){1,3})$') { return [version]$Matches[1] }
+    return $null
+}
+
+function Extraer-TagDeUrl([string]$Url) {
+    if ($Url -match '/releases/tag/([^/\s]+)') { return $Matches[1] }
+    return $null
+}
+
+function Obtener-VersionFallback {
+    # Plan B si la API falla (cuota de consultas agotada, error HTTP 403):
+    # github.com/releases/latest redirige a la ultima etiqueta y no usa esa cuota.
+    $peticion = [Net.HttpWebRequest]::Create("https://github.com/$RepoPropietario/$RepoNombre/releases/latest")
+    $peticion.UserAgent = 'FGTech-Instalador-Actualizador'
+    $peticion.Timeout = 15000
+    $respuesta = $peticion.GetResponse()
+    try {
+        $tag = Extraer-TagDeUrl ([string]$respuesta.ResponseUri)
+        if (-not $tag) { throw 'No se pudo leer el tag de la direccion final de GitHub.' }
+        return $tag
+    } finally {
+        $respuesta.Close()
+    }
+}
+
+function Evaluar-Actualizacion($Json) {
+    # Devuelve la version remota solo si es mas nueva que la actual.
+    if (-not $Json -or -not $Json.tag_name) { return $null }
+    $remota = Extraer-TagVersion ([string]$Json.tag_name)
+    if ($remota -and $remota -gt [version]$Version) {
+        return [pscustomobject]@{ Tag = [string]$Json.tag_name; Version = $remota }
+    }
+    return $null
+}
+
+function Procesar-Comprobacion([string]$Modo, $Json, $ErrorComprobacion) {
+    if ($Modo -eq 'Manual' -and -not $script:EnCurso) { $btnUpdate.Enabled = $true }
+    if ($ErrorComprobacion) {
+        $detalle = $ErrorComprobacion.Message
+        if ($detalle -match '403') {
+            $detalle = "GitHub ha limitado temporalmente las consultas desde esta direccion IP (se restablecen en unos minutos).`r`n$detalle"
+        }
+        Escribir-Log "ADVERTENCIA al consultar actualizaciones: $($ErrorComprobacion.Message)"
+        if ($Modo -eq 'Manual') {
+            $lblEstado.Text = 'No se pudo comprobar la version remota.'
+            [System.Windows.Forms.MessageBox]::Show(
+                "No se pudo consultar GitHub.`r`n$detalle",
+                'Actualizador', 'OK', 'Warning'
+            ) | Out-Null
+        }
+        return
+    }
+    $info = Evaluar-Actualizacion $Json
+    if ($info) {
+        Escribir-Log "Actualizacion disponible: $($info.Version)."
+        if ($Modo -eq 'Manual') {
+            $lblEstado.Text = "Nueva version disponible: $($info.Version)."
+            $pregunta = [System.Windows.Forms.MessageBox]::Show(
+                "Version instalada: $Version`r`nVersion publicada: $($info.Version)`r`n`r`n¿Descargar e instalar la actualizacion?",
+                'Actualizador', 'YesNo', 'Question'
+            )
+            if ($pregunta -eq [System.Windows.Forms.DialogResult]::Yes) { Instalar-Actualizacion $info }
+        } else {
+            $lblMarca.Text = "FG Tech Software V$Version - actualizacion $($info.Version) disponible en el boton 'Buscar actualizaciones'"
+        }
+    } else {
+        $publicada = if ($Json -and $Json.tag_name) { $Json.tag_name } else { 'desconocida' }
+        Escribir-Log "Sin actualizaciones. Ultima publicada: $publicada."
+        if ($Modo -eq 'Manual') {
+            $lblEstado.Text = 'Ya tienes la ultima version publicada.'
+            [System.Windows.Forms.MessageBox]::Show("Ya tienes la ultima version (V$Version).", 'Actualizador', 'OK', 'Information') | Out-Null
+        }
+    }
+}
+
+function Iniciar-Comprobacion([string]$Modo) {
+    try {
+        if ($script:ClienteVersion.IsBusy) {
+            if ($Modo -eq 'Manual') { $lblEstado.Text = 'Ya hay una comprobacion en marcha.' }
+            return
+        }
+        $script:ModoComprobacion = $Modo
+        if ($Modo -eq 'Manual') {
+            $btnUpdate.Enabled = $false
+            $lblEstado.Text = 'Consultando la ultima version en GitHub...'
+            $form.Refresh()
+        }
+        Escribir-Log "Comprobando actualizaciones (modo $Modo)."
+        $script:ClienteVersion.DownloadStringAsync([Uri]$ApiReleases)
+    } catch {
+        if ($Modo -eq 'Manual') { $btnUpdate.Enabled = $true }
+        Escribir-Log "ERROR al iniciar la comprobacion: $($_.Exception.Message)"
+        Procesar-Comprobacion $Modo $null $_.Exception
+    }
+}
+
+function Instalar-Actualizacion($Info) {
+    if ($script:EnCurso) {
+        [System.Windows.Forms.MessageBox]::Show('Hay una instalacion en curso. Espera a que termine.', 'Actualizador', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $sufijo = [Guid]::NewGuid().ToString('N').Substring(0, 8)
+    $carpetaTemp = Join-Path ([IO.Path]::GetTempPath()) "InstaladorActualizacion_$sufijo"
+    try {
+        $lblEstado.Text = "Descargando la version $($Info.Version)..."
+        $form.Refresh()
+        $urlZip = $UrlZipTags -f $Info.Tag
+        New-Item -ItemType Directory -Path $carpetaTemp -Force | Out-Null
+        $zip = Join-Path $carpetaTemp 'actualizacion.zip'
+        $clienteZip = Obtener-ClienteWeb
+        try { $clienteZip.DownloadFile($urlZip, $zip) } finally { $clienteZip.Dispose() }
+        $carpetaZip = Join-Path $carpetaTemp 'descomprimido'
+        Expand-Archive -LiteralPath $zip -DestinationPath $carpetaZip -Force
+        $raiz = Get-ChildItem -LiteralPath $carpetaZip -Directory | Select-Object -First 1
+        if (-not $raiz) { throw 'El archivo descargado no tiene la estructura esperada.' }
+        $copiados = @()
+        foreach ($nombre in $FicherosActualizables) {
+            $origen = Join-Path $raiz.FullName $nombre
+            if (-not (Test-Path -LiteralPath $origen)) { continue }
+            $destino = Join-Path $PSScriptRoot $nombre
+            if (Test-Path -LiteralPath $destino) {
+                Copy-Item -LiteralPath $destino -Destination ($destino + '.bak') -Force
+            }
+            Copy-Item -LiteralPath $origen -Destination $destino -Force
+            Unblock-File -LiteralPath $destino
+            $copiados += $nombre
+        }
+        if ($copiados.Count -eq 0) { throw 'No se encontraron ficheros actualizables en el archivo.' }
+        Escribir-Log "Actualizacion a $($Info.Version) aplicada: $($copiados -join ', ')."
+        $lblEstado.Text = "Actualizado a la version $($Info.Version)."
+        $reiniciar = [System.Windows.Forms.MessageBox]::Show(
+            "Actualizado a la version $($Info.Version).`r`n¿Reiniciar el instalador para usarla?",
+            'Actualizador', 'YesNo', 'Information'
+        )
+        if ($reiniciar -eq [System.Windows.Forms.DialogResult]::Yes) {
+            $exe = Join-Path $PSHOME 'powershell.exe'
+            Start-Process -FilePath $exe -ArgumentList ("-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSScriptRoot\InstaladorSoftware.ps1`"")
+            $form.Close()
+        }
+    } catch {
+        Escribir-Log "ERROR al aplicar la actualizacion: $($_.Exception.Message)"
+        $lblEstado.Text = 'La actualizacion no se pudo completar.'
+        [System.Windows.Forms.MessageBox]::Show(
+            "No se pudo aplicar la actualizacion.`r`n$($_.Exception.Message)",
+            'Actualizador', 'OK', 'Error'
+        ) | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $carpetaTemp -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not $script:EnCurso) { $btnUpdate.Enabled = $true }
+    }
+}
+
+# Cliente reutilizado para todas las comprobaciones. La respuesta llega de
+# forma asincrona (no congela la ventana) y se procesa en el hilo grafico.
+$script:ClienteVersion = Obtener-ClienteWeb
+$script:ClienteVersion.add_DownloadStringCompleted({
+    param($emisor, $evento)
+    try {
+        $modo = $script:ModoComprobacion
+        if ($evento.Error) {
+            $tagAlterno = $null
+            try { $tagAlterno = Obtener-VersionFallback } catch {
+                Escribir-Log "ADVERTENCIA en el plan B del actualizador: $($_.Exception.Message)"
+            }
+            if ($tagAlterno) {
+                Procesar-Comprobacion $modo ([pscustomobject]@{ tag_name = $tagAlterno }) $null
+            } else {
+                Procesar-Comprobacion $modo $null $evento.Error
+            }
+        } else {
+            $json = $null
+            try { $json = $evento.Result | ConvertFrom-Json } catch {
+                Procesar-Comprobacion $modo $null $_.Exception
+                return
+            }
+            Procesar-Comprobacion $modo $json $null
+        }
+    } catch {
+        Escribir-Log "ERROR en la respuesta del actualizador: $($_.Exception.Message)"
+    }
+})
+
+# Deteccion de aplicaciones instaladas en segundo plano: la consulta a winget
+# y las caracteristicas de Windows tardan mucho, asi que se ejecutan en un
+# runspace aparte y la interfaz sondea el resultado con un temporizador.
+foreach ($app in $Catalogo) { $app | Add-Member -NotePropertyName Instalado -NotePropertyValue $false -Force }
+
+$guionDeteccion = {
+    param($d)
+    function Escribir([string]$m) {
+        try { Add-Content -LiteralPath $d.Log -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8 } catch { }
+    }
+    $estados = @{}
+    foreach ($a in $d.Catalogo) { $estados[$a.Id] = $false }
 
     # Una sola consulta de Winget para todas las aplicaciones (sin invocar Winget por programa).
-    if ($WingetExe) {
+    $ids = @{}
+    if ($d.Winget) {
         try {
-            $salida = (& $WingetExe list --source winget --accept-source-agreements 2>&1 | Out-String)
-            foreach ($app in $Catalogo) {
-                if ($app.Especial) { continue }
-                $patronId = '(?<!\S)' + [regex]::Escape($app.Id) + '(?!\S)'
-                if ($salida -match $patronId) { $ids[$app.Id] = $true }
+            $salida = (& $d.Winget list --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+            foreach ($a in $d.Catalogo) {
+                if ($a.Especial) { continue }
+                $patronId = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)'
+                if ($salida -match $patronId) { $ids[$a.Id] = $true }
             }
         } catch {
-            Escribir-Log "ADVERTENCIA al consultar winget list: $($_.Exception.Message)"
+            Escribir "ADVERTENCIA al consultar winget list: $($_.Exception.Message)"
         }
     }
 
     # Complementa la deteccion de instalaciones no reconocidas por Winget.
+    $nombres = @()
     foreach ($rama in @(
         'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*',
         'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
@@ -123,35 +379,96 @@ function Obtener-Instalados {
         } catch { }
     }
 
-    foreach ($app in $Catalogo) {
-        $app | Add-Member -NotePropertyName Instalado -NotePropertyValue $false -Force
-        if ($app.Especial -eq 'OpenSSH') {
+    foreach ($a in $d.Catalogo) {
+        $instalado = $false
+        if ($a.Especial -eq 'OpenSSH') {
+            try { $instalado = ((Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop).State -eq 'Installed') }
+            catch { Escribir "ADVERTENCIA al detectar OpenSSH: $($_.Exception.Message)" }
+        } elseif ($a.Especial -eq 'NetFx35') {
+            try { $instalado = ((Get-WindowsOptionalFeature -Online -FeatureName NetFx3 -ErrorAction Stop).State -eq 'Enabled') }
+            catch { Escribir "ADVERTENCIA al detectar .NET Framework 3.5: $($_.Exception.Message)" }
+        } elseif ($a.Especial -eq 'VB6Controles') {
             try {
-                $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop
-                $app.Instalado = ($cap.State -eq 'Installed')
-            } catch { Escribir-Log "ADVERTENCIA al detectar OpenSSH: $($_.Exception.Message)" }
-        } elseif ($app.Especial -eq 'NetFx35') {
-            try {
-                $feature = Get-WindowsOptionalFeature -Online -FeatureName NetFx3 -ErrorAction Stop
-                $app.Instalado = ($feature.State -eq 'Enabled')
-            } catch { Escribir-Log "ADVERTENCIA al detectar .NET Framework 3.5: $($_.Exception.Message)" }
-        } elseif ($app.Especial -eq 'VB6Controles') {
-            try {
-                $encontrado = $false
-                foreach ($nombre in $nombres) {
-                    if ($nombre -match '(?i)Visual\s+Basic\s*6') { $encontrado = $true; break }
+                foreach ($n in $nombres) {
+                    if ($n -match '(?i)Visual\s+Basic\s*6') { $instalado = $true; break }
                 }
-                $app.Instalado = $encontrado
-            } catch { Escribir-Log "ADVERTENCIA al detectar controles de Visual Basic 6: $($_.Exception.Message)" }
-        } elseif ($ids.ContainsKey($app.Id)) {
-            $app.Instalado = $true
-        } elseif ($app.Patron) {
-            foreach ($nombre in $nombres) {
-                if ($nombre -match $app.Patron) { $app.Instalado = $true; break }
+            } catch { }
+        } elseif ($ids.ContainsKey($a.Id)) {
+            $instalado = $true
+        } elseif ($a.Patron) {
+            foreach ($n in $nombres) {
+                if ($n -match $a.Patron) { $instalado = $true; break }
             }
         }
+        $estados[$a.Id] = $instalado
     }
+    return $estados
 }
+
+$script:EstadoDeteccion = @{ EnCurso = $false }
+$script:MotorDeteccion = $null
+$script:TrabajoDeteccion = $null
+$script:InicioDeteccion = Get-Date
+$timerDeteccion = New-Object System.Windows.Forms.Timer
+$timerDeteccion.Interval = 700
+
+function Iniciar-Deteccion([string]$Origen) {
+    if ($script:EstadoDeteccion.EnCurso -or $script:EnCurso) { return }
+    $script:EstadoDeteccion.EnCurso = $true
+    $btnActualizar.Enabled = $false
+    $lblEstado.Text = 'Comprobando aplicaciones instaladas (en segundo plano)...'
+    Escribir-Log "Deteccion de aplicaciones iniciada ($Origen)."
+    $datos = @{
+        Catalogo = @($Catalogo | Select-Object Id, Especial, Patron)
+        Winget = $WingetExe
+        Log = $LogGeneral
+    }
+    $script:MotorDeteccion = [powershell]::Create()
+    $script:TrabajoDeteccion = $script:MotorDeteccion.AddScript($guionDeteccion).AddArgument($datos).BeginInvoke()
+    $script:InicioDeteccion = Get-Date
+    $timerDeteccion.Start()
+}
+
+$timerDeteccion.Add_Tick({
+    if (-not $script:TrabajoDeteccion) { $timerDeteccion.Stop(); return }
+    if (-not $script:TrabajoDeteccion.IsCompleted) {
+        if (((Get-Date) - $script:InicioDeteccion).TotalMinutes -gt 5) {
+            $timerDeteccion.Stop()
+            $script:MotorDeteccion.Stop()
+            $script:MotorDeteccion.Dispose()
+            $script:MotorDeteccion = $null
+            $script:TrabajoDeteccion = $null
+            $script:EstadoDeteccion.EnCurso = $false
+            if (-not $script:EnCurso) { $btnActualizar.Enabled = $true }
+            $lblEstado.Text = 'La deteccion ha tardado demasiado y se ha cancelado. Reintenta mas tarde.'
+            Escribir-Log 'La deteccion de aplicaciones supero el tiempo maximo y fue cancelada.'
+        }
+        return
+    }
+    $timerDeteccion.Stop()
+    $estados = $null
+    try {
+        $salida = $script:MotorDeteccion.EndInvoke($script:TrabajoDeteccion)
+        if ($salida -and $salida.Count -gt 0) { $estados = $salida[0] }
+    } catch {
+        Escribir-Log "ERROR en la deteccion: $($_.Exception.Message)"
+    } finally {
+        $script:MotorDeteccion.Dispose()
+        $script:MotorDeteccion = $null
+        $script:TrabajoDeteccion = $null
+        $script:EstadoDeteccion.EnCurso = $false
+        if (-not $script:EnCurso) { $btnActualizar.Enabled = $true }
+    }
+    if ($estados) {
+        foreach ($app in $Catalogo) {
+            if ($estados.ContainsKey($app.Id)) { $app.Instalado = [bool]$estados[$app.Id] }
+        }
+        Repintar-Listas
+        $lblEstado.Text = if ($WingetExe) { 'Deteccion actualizada. winget esta disponible.' } else { 'Deteccion actualizada. Instala App Installer para usar winget.' }
+    } else {
+        $lblEstado.Text = 'La deteccion no se pudo completar. Pulsa "Actualizar deteccion" para reintentar.'
+    }
+})
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Instalador de software - Windows 11'
@@ -191,6 +508,11 @@ $btnWinget.Text = 'Instalar winget'
 $btnWinget.Size = New-Object System.Drawing.Size(130, 30)
 $btnWinget.Visible = -not $WingetExe
 $panelSuperior.Controls.Add($btnWinget)
+
+$btnUpdate = New-Object System.Windows.Forms.Button
+$btnUpdate.Text = 'Buscar actualizaciones'
+$btnUpdate.Size = New-Object System.Drawing.Size(165, 30)
+$panelSuperior.Controls.Add($btnUpdate)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.SetBounds(18, 125, 813, 337)
@@ -255,7 +577,7 @@ $btnCerrar.Anchor = 'Bottom,Right'
 $form.Controls.Add($btnCerrar)
 # Marca de pie del formulario: version y autor, abajo del todo.
 $lblMarca = New-Object System.Windows.Forms.Label
-$lblMarca.Text = 'FG Tech Software V0.1.20261118'
+$lblMarca.Text = "FG Tech Software V$Version"
 $lblMarca.Font = New-Object System.Drawing.Font('Segoe UI', 7.5)
 $lblMarca.ForeColor = [System.Drawing.Color]::DimGray
 $lblMarca.TextAlign = 'MiddleCenter'
@@ -319,7 +641,7 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 550
 
 function Habilitar-Controles([bool]$Habilitar) {
-    foreach ($btn in @($btnTodos,$btnNinguno,$btnWinget,$btnInstalar,$btnActualizar,$btnCerrar)) {
+    foreach ($btn in @($btnTodos,$btnNinguno,$btnWinget,$btnInstalar,$btnActualizar,$btnUpdate,$btnCerrar)) {
         $btn.Enabled = $Habilitar
     }
     $tabs.Enabled = $Habilitar
@@ -472,15 +794,21 @@ $btnWinget.Add_Click({
     }
 })
 $btnActualizar.Add_Click({
-    $lblEstado.Text = 'Comprobando aplicaciones instaladas...'
-    $form.Refresh()
+    if ($script:EstadoDeteccion.EnCurso) {
+        $lblEstado.Text = 'Ya hay una deteccion en marcha.'
+        return
+    }
     $wingetDisponible = Actualizar-Winget
     $btnWinget.Visible = -not $wingetDisponible
-    Obtener-Instalados
-    Repintar-Listas
-    $lblEstado.Text = if ($wingetDisponible) { 'Deteccion actualizada. winget esta disponible.' } else { 'Deteccion actualizada. Instala App Installer para usar winget.' }
+    if ($wingetDisponible) {
+        Iniciar-Deteccion 'Manual'
+    } else {
+        $lblEstado.Text = 'winget no esta disponible. Registrando App Installer en segundo plano...'
+        Lanzar-RegistroWinget
+    }
 })
 $btnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $RutaLogs + '"') })
+$btnUpdate.Add_Click({ Iniciar-Comprobacion 'Manual' })
 $btnCerrar.Add_Click({ $form.Close() })
 
 $btnInstalar.Add_Click({
@@ -524,9 +852,18 @@ $form.Add_FormClosing({
 })
 
 Escribir-Log 'Aplicacion iniciada.'
-Obtener-Instalados
 Repintar-Listas
-if (-not $WingetExe) { $lblEstado.Text = 'AVISO: instala App Installer con el boton "Instalar winget" para usar winget.' }
+Iniciar-Deteccion 'Arranque'
+if (-not $WingetExe) { Lanzar-RegistroWinget }
+# Comprobacion silenciosa al arrancar: si hay version nueva, avisa en el pie.
+Iniciar-Comprobacion 'Silenciosa'
 [void]$form.ShowDialog()
 $timer.Dispose()
+$timerWinget.Dispose()
+$timerDeteccion.Dispose()
+if ($script:MotorDeteccion) {
+    $script:MotorDeteccion.Stop()
+    $script:MotorDeteccion.Dispose()
+    $script:MotorDeteccion = $null
+}
 $form.Dispose()

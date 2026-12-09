@@ -1,6 +1,6 @@
 # Instalador
 
-**Versión: 0.1.20261118** (la misma que aparece en el pie de la ventana principal).
+**Versión: 0.2.20261209** (definida en la variable `$Version` de `InstaladorSoftware.ps1`; el pie de la ventana la muestra automáticamente).
 
 ## ¿Qué es?
 
@@ -13,6 +13,12 @@ Está pensado para agilizar la configuración inicial de un equipo, por ejemplo,
 El catálogo incluye aplicaciones de ofimática, multimedia, utilidades, administración y desarrollo, además de la pestaña `Frameworks`, que ofrece Microsoft Visual C++ Redistributable 2015-2022 x64/x86, .NET Desktop Runtime 8 y 10, los controles legacy de Visual Basic 6 (SP6) y la opción de habilitar .NET Framework 3.5. La mayoría de los paquetes se instala mediante `winget`, que viene con App Installer. Si no está disponible, el programa intenta registrar App Installer y muestra un botón para abrir su ficha oficial de Microsoft Store. Tras instalarlo, pulsa `Actualizar detección`. .NET Framework 3.5 se habilita mediante las características de Windows.
 
 Los controles legacy de Visual Basic 6 (runtime y OCX como MSCOMCTL) no existen en winget: se instalan de forma silenciosa con `msiexec` a partir del MSI `VB60SP6-KB2708437-x86-ESN.msi`. Descárgalo una vez desde [Microsoft Download Center (id 7030)](https://www.microsoft.com/es-co/download/details.aspx?id=7030) y guárdalo en una carpeta `Extras` junto al script o en `%ProgramData%\InstaladorSoftware\Extras`. Si falta el MSI, la instalación lo indica con el enlace de descarga.
+
+## Actualizador automático
+
+El instalador se autocomprueba contra GitHub: al arrancar (en silencio) y con el botón `Buscar actualizaciones` consulta la API `https://api.github.com/repos/fgalian/Instalador/releases/latest` y compara el tag del último release (por ejemplo `v0.2.20261209`) con la variable `$Version` del script. Si la publicada es más nueva, ofrece descargar el zip del tag y reemplazar `InstaladorSoftware.ps1` y `instalar.bat` por los del repositorio, guardando antes una copia `.bak` de los actuales, y propone reiniciar la aplicación. Sin conexión o ante cualquier error, la comprobación se ignora y el instalador funciona con normalidad.
+
+Para publicar una versión nueva: actualizar `$Version` (el pie de la ventana la usa automáticamente), subir los cambios y crear un release en GitHub con el tag `v$Version`. Los ficheros a distribuir van dentro del propio repositorio (no hace falta subir assets al release).
 
 ## Cómo ejecutarlo
 
