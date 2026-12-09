@@ -35,6 +35,10 @@ $Catalogo = @(
     [pscustomobject]@{ Nombre='Adobe Acrobat Reader 64-bit'; Categoria='Ofimatica'; Id='Adobe.Acrobat.Reader.64-bit'; Perfil=@('Basico'); Especial='' ; Patron='Adobe Acrobat|Acrobat Reader' }
     [pscustomobject]@{ Nombre='LibreOffice'; Categoria='Ofimatica'; Id='TheDocumentFoundation.LibreOffice'; Perfil=@('Basico'); Especial='' ; Patron='LibreOffice' }
     [pscustomobject]@{ Nombre='PDF24 Creator'; Categoria='Ofimatica'; Id='geeksoftwareGmbH.PDF24Creator'; Perfil=@('Basico'); Especial='' ; Patron='PDF24 Creator' }
+    [pscustomobject]@{ Nombre='Configurador FNMT'; Categoria='Ofimatica'; Id='FNMT.ConfiguradorFNMT'; Perfil=@('Basico'); Especial='' ; Patron='Configurador FNMT' }
+    [pscustomobject]@{ Nombre='Instalador de tarjetas DNIe'; Categoria='Ofimatica'; Id='SpanishGovernment.InstaladorDNIe'; Perfil=@('Basico'); Especial='' ; Patron='DNIe' }
+    [pscustomobject]@{ Nombre='Deposito Digital 2025 (D2)'; Categoria='Ofimatica'; Id='CORPME.D2.2025'; Perfil=@('Basico'); Especial='' ; Patron='Dep[oó]sito Digital' }
+    [pscustomobject]@{ Nombre='Legalia 2'; Categoria='Ofimatica'; Id='CORPME.Legalia'; Perfil=@('Basico'); Especial='' ; Patron='Legalia' }
     [pscustomobject]@{ Nombre='GIMP'; Categoria='Multimedia'; Id='GIMP.GIMP'; Perfil=@('Basico'); Especial='' ; Patron='GIMP' }
     [pscustomobject]@{ Nombre='VLC'; Categoria='Multimedia'; Id='VideoLAN.VLC'; Perfil=@('Basico'); Especial='' ; Patron='VLC media player' }
     [pscustomobject]@{ Nombre='7-Zip'; Categoria='Utilidades'; Id='7zip.7zip'; Perfil=@('Basico'); Especial='' ; Patron='7-Zip' }
@@ -61,8 +65,12 @@ $Catalogo = @(
     [pscustomobject]@{ Nombre='.NET Desktop Runtime 10'; Categoria='Frameworks'; Id='Microsoft.DotNet.DesktopRuntime.10'; Perfil=@(); Especial='' ; Patron='Microsoft (Windows|\.NET) Desktop Runtime -? 10' }
     [pscustomobject]@{ Nombre='.NET Desktop Runtime 8'; Categoria='Frameworks'; Id='Microsoft.DotNet.DesktopRuntime.8'; Perfil=@(); Especial='' ; Patron='Microsoft (Windows|\.NET) Desktop Runtime -? 8' }
     [pscustomobject]@{ Nombre='.NET Framework 3.5 (NetFx3)'; Categoria='Frameworks'; Id='WINDOWS_NETFX3'; Perfil=@(); Especial='NetFx35'; Patron='' }
+    [pscustomobject]@{ Nombre='Java 8 (Oracle JRE)'; Categoria='Frameworks'; Id='Oracle.JavaRuntimeEnvironment'; Perfil=@(); Especial='' ; Patron='(?i)Java\s*8|Java\(TM\)[^0-9]*\b8\b' }
     [pscustomobject]@{ Nombre='Controles legacy de Visual Basic 6 (SP6)'; Categoria='Frameworks'; Id='WINDOWS_VB6CONTROLES'; Perfil=@(); Especial='VB6Controles'; Patron='' }
 )
+
+# Orden alfabetico dentro de cada categoria para las listas de la interfaz.
+$Catalogo = @($Catalogo | Sort-Object Categoria, Nombre)
 
 $RutaLogs = Join-Path $env:ProgramData 'InstaladorSoftware\Logs'
 New-Item -Path $RutaLogs -ItemType Directory -Force | Out-Null
@@ -580,6 +588,8 @@ $script:ClienteVersion.add_DownloadStringCompleted({
 foreach ($app in $Catalogo) {
     $app | Add-Member -NotePropertyName Instalado -NotePropertyValue $false -Force
     $app | Add-Member -NotePropertyName NecesitaActualizacion -NotePropertyValue $false -Force
+    $app | Add-Member -NotePropertyName VersionInstalada -NotePropertyValue '' -Force
+    $app | Add-Member -NotePropertyName VersionNueva -NotePropertyValue '' -Force
 }
 
 $guionDeteccion = {
@@ -615,6 +625,12 @@ $guionDeteccion = {
     }
     $estados = @{}
     foreach ($a in $d.Catalogo) { $estados[$a.Id] = $false }
+    $versiones = @{}
+    $nuevas = @{}
+    foreach ($a in $d.Catalogo) {
+        $versiones[$a.Id] = ''
+        $nuevas[$a.Id] = ''
+    }
 
     # Una sola consulta de Winget para todas las aplicaciones (sin invocar Winget por programa).
     $ids = @{}
@@ -629,6 +645,13 @@ $guionDeteccion = {
                 if ($a.Especial) { continue }
                 $patronId = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)'
                 if ($salida -match $patronId) { $ids[$a.Id] = $true }
+            }
+            # Version instalada: el token numerico que sigue al Id en la tabla
+            # de "winget list" (columnas Nombre, Id, Version, ...).
+            foreach ($a in $d.Catalogo) {
+                if ($a.Especial) { continue }
+                $patronVersion = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)\s+([0-9][0-9A-Za-z.\-+]*)'
+                if ($salida -match $patronVersion) { $versiones[$a.Id] = $Matches[1] }
             }
         } catch {
             Escribir "ADVERTENCIA al consultar winget list: $($_.Exception.Message)"
@@ -684,15 +707,22 @@ $guionDeteccion = {
             }
             foreach ($a in $d.Catalogo) {
                 if ($a.Especial) { continue }
-                $patronId = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)'
-                if ($mejoras -match $patronId) { $actualizables[$a.Id] = $true }
+                # Version instalada y disponible: los dos tokens numericos que
+                # siguen al Id en la tabla de "winget upgrade" (Version y
+                # Available). Si sale, la disponible manda sobre la instalada.
+                $patronDoble = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)\s+([0-9][0-9A-Za-z.\-+]*)\s+([0-9][0-9A-Za-z.\-+]*)'
+                if ($mejoras -match $patronDoble) {
+                    $actualizables[$a.Id] = $true
+                    $versiones[$a.Id] = $Matches[1]
+                    $nuevas[$a.Id] = $Matches[2]
+                }
             }
         } catch {
             Escribir "ADVERTENCIA al consultar winget upgrade: $($_.Exception.Message)"
         }
     }
 
-    return @($estados, $actualizables)
+    return @($estados, $actualizables, $versiones, $nuevas)
 }
 
 $script:EstadoDeteccion = @{ EnCurso = $false }
@@ -764,9 +794,13 @@ $timerDeteccion.Add_Tick({
     }
     if ($estados) {
         $mejoras = if ($salida -and $salida.Count -gt 1) { $salida[1] } else { $null }
+        $versiones = if ($salida -and $salida.Count -gt 2) { $salida[2] } else { $null }
+        $nuevas = if ($salida -and $salida.Count -gt 3) { $salida[3] } else { $null }
         foreach ($app in $Catalogo) {
             if ($estados.ContainsKey($app.Id)) { $app.Instalado = [bool]$estados[$app.Id] }
             $app.NecesitaActualizacion = ($mejoras -and $mejoras.ContainsKey($app.Id) -and [bool]$mejoras[$app.Id])
+            $app.VersionInstalada = if ($versiones -and $versiones.ContainsKey($app.Id)) { [string]$versiones[$app.Id] } else { '' }
+            $app.VersionNueva = if ($nuevas -and $nuevas.ContainsKey($app.Id)) { [string]$nuevas[$app.Id] } else { '' }
         }
         Repintar-Listas
         $conMejoras = @($Catalogo | Where-Object { $_.NecesitaActualizacion }).Count
@@ -795,8 +829,9 @@ $lblTitulo.SetBounds(18, 12, 790, 30)
 $form.Controls.Add($lblTitulo)
 
 $lblInfo = New-Object System.Windows.Forms.Label
-$lblInfo.Text = 'Los programas ya instalados apareceran marcados como [INSTALADO] y los con version nueva como [ACTUALIZACION DISPONIBLE].'
-$lblInfo.SetBounds(20, 48, 800, 25)
+$lblInfo.Text = 'Cada aplicacion muestra un tick verde si esta instalada (naranja si hay una version nueva disponible), su version en la columna Version y, si existe, la version disponible en la ultima columna.'
+# Dos lineas de texto: altura suficiente para que no se corte el renglon inferior.
+$lblInfo.SetBounds(20, 44, 805, 34)
 $form.Controls.Add($lblInfo)
 
 $panelSuperior = New-Object System.Windows.Forms.FlowLayoutPanel
@@ -832,17 +867,39 @@ $form.Controls.Add($tabs)
 
 $Listas = @{}
 $Categorias = @('Ofimatica','Multimedia','Utilidades','Administracion','Desarrollo','Frameworks')
+# Fuente del tick verde (Segoe UI Symbol garantiza el glifo ✔) reutilizada en todas las listas.
+$script:FuenteTick = New-Object System.Drawing.Font('Segoe UI Symbol', 10, [System.Drawing.FontStyle]::Bold)
+
+function Ajustar-Columnas([System.Windows.Forms.ListView]$lista) {
+    # La primera columna ocupa el espacio sobrante para que Instalado y
+    # Actualizacion queden siempre en la misma posicion horizontal.
+    if ($lista.Columns.Count -ge 4) {
+        $lista.Columns[0].Width = [Math]::Max(200, $lista.ClientSize.Width - $lista.Columns[1].Width - $lista.Columns[2].Width - $lista.Columns[3].Width - 8)
+    }
+}
+
 foreach ($categoria in $Categorias) {
     $tab = New-Object System.Windows.Forms.TabPage
     $tab.Text = $categoria
     $tabs.TabPages.Add($tab)
 
-    $lista = New-Object System.Windows.Forms.CheckedListBox
+    # ListView en modo Detalles: columnas fijas (aplicacion / instalado /
+    # actualizacion) y casillas de seleccion. Un CheckedListBox no soporta
+    # columnas y por eso las etiquetas quedaban desalineadas.
+    $lista = New-Object System.Windows.Forms.ListView
+    $lista.View = 'Details'
+    $lista.CheckBoxes = $true
+    $lista.MultiSelect = $false
+    $lista.FullRowSelect = $true
+    $lista.GridLines = $true
+    $lista.HeaderStyle = 'Nonclickable'
     $lista.Dock = 'Fill'
-    $lista.CheckOnClick = $true
-    $lista.IntegralHeight = $false
-    $lista.HorizontalScrollbar = $true
     $lista.Font = New-Object System.Drawing.Font('Segoe UI', 10)
+    [void]$lista.Columns.Add('Aplicacion', 360, 'Left')
+    [void]$lista.Columns.Add('Instalado', 90, 'Left')
+    [void]$lista.Columns.Add('Version', 160, 'Left')
+    [void]$lista.Columns.Add('Actualizacion', 200, 'Left')
+    $lista.Add_Resize({ Ajustar-Columnas $this })
     $tab.Controls.Add($lista)
     $Listas[$categoria] = $lista
 }
@@ -896,25 +953,46 @@ $lblMarca.SetBounds(20, 643, 810, 16)
 $lblMarca.Anchor = 'Bottom,Left,Right'
 $form.Controls.Add($lblMarca)
 
-# Las listas contienen objetos (no texto), lo que preserva el identificador al marcar.
+# Las listas (ListView en modo Detalles) guardan la aplicacion en Tag y pintan
+# un tick verde en la columna Instalado y un aviso naranja en Actualizacion.
 function Repintar-Listas {
     foreach ($categoria in $Categorias) {
         $lista = $Listas[$categoria]
         $seleccionados = @{}
-        foreach ($item in $lista.CheckedItems) { $seleccionados[$item.Id] = $true }
+        foreach ($item in $lista.CheckedItems) { $seleccionados[$item.Tag.Id] = $true }
+        $lista.BeginUpdate()
         $lista.Items.Clear()
         foreach ($app in ($Catalogo | Where-Object Categoria -eq $categoria)) {
-            $etiqueta = $app.Nombre
+            $elemento = New-Object System.Windows.Forms.ListViewItem($app.Nombre)
+            $elemento.Tag = $app
+            $elemento.UseItemStyleForSubItems = $false
+            [void]$elemento.SubItems.Add('')
+            [void]$elemento.SubItems.Add('')
+            [void]$elemento.SubItems.Add('')
             if ($app.NecesitaActualizacion) {
-                $etiqueta = "$($app.Nombre)    [INSTALADO] [ACTUALIZACION DISPONIBLE]"
+                # Tick naranja: instalada pero con version nueva disponible.
+                $elemento.SubItems[1].Text = '✔'
+                $elemento.SubItems[1].ForeColor = [System.Drawing.Color]::DarkOrange
+                $elemento.SubItems[1].Font = $script:FuenteTick
+                if ($app.VersionInstalada) {
+                    $elemento.SubItems[2].Text = $app.VersionInstalada
+                    $elemento.SubItems[2].ForeColor = [System.Drawing.Color]::DimGray
+                }
+                $elemento.SubItems[3].Text = if ($app.VersionNueva) { '↑ ' + $app.VersionNueva } else { '↑ hay actualizacion' }
+                $elemento.SubItems[3].ForeColor = [System.Drawing.Color]::DarkOrange
             } elseif ($app.Instalado) {
-                $etiqueta = "$($app.Nombre)    [INSTALADO]"
+                $elemento.SubItems[1].Text = '✔'
+                $elemento.SubItems[1].ForeColor = [System.Drawing.Color]::ForestGreen
+                $elemento.SubItems[1].Font = $script:FuenteTick
+                if ($app.VersionInstalada) {
+                    $elemento.SubItems[2].Text = $app.VersionInstalada
+                    $elemento.SubItems[2].ForeColor = [System.Drawing.Color]::DimGray
+                }
             }
-            $elemento = [pscustomobject]@{ Nombre=$etiqueta; Id=$app.Id; App=$app }
-            $indice = $lista.Items.Add($elemento)
-            if ($seleccionados.ContainsKey($app.Id)) { $lista.SetItemChecked($indice, $true) }
+            [void]$lista.Items.Add($elemento)
+            if ($seleccionados.ContainsKey($app.Id)) { $elemento.Checked = $true }
         }
-        $lista.DisplayMember = 'Nombre'
+        $lista.EndUpdate()
     }
     Actualizar-Contador
 }
@@ -922,7 +1000,7 @@ function Repintar-Listas {
 function Obtener-Seleccionados {
     $eleccion = @()
     foreach ($categoria in $Categorias) {
-        foreach ($item in $Listas[$categoria].CheckedItems) { $eleccion += $item.App }
+        foreach ($item in $Listas[$categoria].CheckedItems) { $eleccion += $item.Tag }
     }
     return $eleccion
 }
@@ -943,9 +1021,9 @@ function Marcar-Todos([bool]$Seleccionar) {
     foreach ($categoria in $Categorias) {
         $lista = $Listas[$categoria]
         for ($i = 0; $i -lt $lista.Items.Count; $i++) {
-            $item = $lista.Items[$i].App
+            $item = $lista.Items[$i].Tag
             $marcar = $Seleccionar -and ((-not $item.Instalado) -or $item.NecesitaActualizacion)
-            $lista.SetItemChecked($i, $marcar)
+            $lista.Items[$i].Checked = $marcar
         }
     }
     Actualizar-Contador
@@ -1165,6 +1243,8 @@ $timer.Add_Tick({
             Escribir-Log "OK: $($script:AppActual.Nombre)"
             $script:AppActual.Instalado = $true
             $script:AppActual.NecesitaActualizacion = $false
+            $script:AppActual.VersionInstalada = ''
+            $script:AppActual.VersionNueva = ''
         } else {
             $detalle = ''
             if (Test-Path -LiteralPath $script:ErrorActual) {
@@ -1323,6 +1403,7 @@ $form.Add_FormClosing({
 
 Escribir-Log 'Aplicacion iniciada.'
 Repintar-Listas
+foreach ($lv in $Listas.Values) { Ajustar-Columnas $lv }
 Iniciar-Deteccion 'Arranque'
 if (-not $WingetExe) { Lanzar-RegistroWinget 'Familia' 'SinStore' }
 # Comprobacion silenciosa al arrancar: si hay version nueva, avisa en el pie.
