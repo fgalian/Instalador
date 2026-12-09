@@ -76,35 +76,116 @@ function Escribir-Log([string]$Mensaje) {
     Add-Content -LiteralPath $LogGeneral -Value $linea -Encoding UTF8
 }
 
+function Probar-Ejecutable([string]$Ruta) {
+    # Sonda rapida: lanza el fichero sin ventana y comprueba que responde.
+    $proceso = $null
+    try {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $Ruta
+        $info.Arguments = '--version'
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $proceso = [System.Diagnostics.Process]::Start($info)
+        if (-not $proceso.WaitForExit(20000)) {
+            try { $proceso.Kill() } catch { }
+            return $false
+        }
+        return ($proceso.ExitCode -eq 0)
+    } catch {
+        return $false
+    } finally {
+        if ($proceso) { $proceso.Dispose() }
+    }
+}
+
 function Actualizar-Winget {
-    # Solo comprueba si winget.exe ya esta disponible: el registro de App
-    # Installer, si hace falta, se gestiona en segundo plano aparte.
+    # Busca winget.exe y comprueba que se puede ejecutar de verdad: el alias
+    # de WindowsApps puede existir pero denegar la ejecucion ("Acceso
+    # denegado") tras una actualizacion de App Installer o al elevar con una
+    # cuenta distinta a la que tiene registrado el alias.
+    $candidatos = @()
     $comando = Get-Command winget.exe -ErrorAction SilentlyContinue
-    $script:WingetExe = if ($comando) { $comando.Source } else { $null }
-    return [bool]$script:WingetExe
+    if ($comando) { $candidatos += $comando.Source }
+    $candidatos += (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe')
+    $ubicaciones = @()
+    try { $ubicaciones += @(Get-AppxPackage -Name Microsoft.DesktopAppInstaller -ErrorAction Stop | ForEach-Object { $_.InstallLocation }) } catch { }
+    if ($ubicaciones.Count -eq 0) {
+        try { $ubicaciones += @(Get-AppxPackage -AllUsers -Name Microsoft.DesktopAppInstaller -ErrorAction Stop | ForEach-Object { $_.InstallLocation }) } catch { }
+    }
+    foreach ($ubicacion in $ubicaciones) {
+        if ($ubicacion) { $candidatos += (Join-Path $ubicacion 'winget.exe') }
+    }
+
+    foreach ($candidato in ($candidatos | Where-Object { $_ } | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $candidato)) { continue }
+        if (Probar-Ejecutable $candidato) {
+            if ($script:WingetExe -ne $candidato) {
+                Escribir-Log "winget resuelto y operativo: $candidato"
+            }
+            $script:WingetExe = $candidato
+            return $true
+        }
+        Escribir-Log "ADVERTENCIA: winget existe pero no se puede ejecutar: $candidato"
+    }
+    if ($script:WingetExe) { Escribir-Log 'winget deja de estar operativo. Se intentara reparar.' }
+    $script:WingetExe = $null
+    return $false
 }
 
 # Registro de App Installer en segundo plano: lanza un proceso oculto y sondea
 # su fin con un temporizador, de forma que la ventana no queda bloqueada.
 $script:ProcesoWinget = $null
+$script:InicioRegistroWinget = Get-Date
+$script:EstrategiaRegistro = 'Familia'
+$script:SiguientePasoWinget = 'Nada'
 $timerWinget = New-Object System.Windows.Forms.Timer
 $timerWinget.Interval = 1500
 
 function Lanzar-RegistroWinget {
+    param([string]$Estrategia = 'Familia', [string]$Siguiente = 'Nada')
     if ($script:ProcesoWinget) {
         $script:ProcesoWinget.Refresh()
         if (-not $script:ProcesoWinget.HasExited) { return }
     }
-    $comando = "`$ErrorActionPreference = 'Stop'; Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe"
+    # Via 'Familia': registro por nombre de familia (puede quedar en cola si la
+    # Store acaba de actualizar el paquete). Via 'Manifiesto': registra el
+    # usuario actual desde el paquete ya presente en el equipo, sin Store.
+    $plantilla = @'
+$ErrorActionPreference = 'Stop'
+function Nota($m) {
+    try {
+        Add-Content -LiteralPath (Join-Path $env:ProgramData 'InstaladorSoftware\Logs\RegistroWinget.log') -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8
+    } catch { }
+}
+try {
+    Nota 'Estrategia: %%EST%%'
+    if ('%%EST%%' -eq 'Familia') {
+        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe
+    } else {
+        $p = Get-AppxPackage -AllUsers Microsoft.DesktopAppInstaller | Select-Object -First 1
+        if (-not $p) { throw 'App Installer no esta presente en el equipo (sin paquete staged).' }
+        Add-AppxPackage -DisableDevelopmentMode -Register "$($p.InstallLocation)\AppxManifest.xml"
+    }
+    Nota 'Registro completado.'
+    exit 0
+} catch {
+    Nota ('ERROR: ' + ($_ | Out-String).Trim())
+    exit 1
+}
+'@
+    $comando = $plantilla.Replace('%%EST%%', $Estrategia)
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($comando)
     $codificado = [Convert]::ToBase64String($bytes)
     try {
+        $script:EstrategiaRegistro = $Estrategia
+        $script:SiguientePasoWinget = $Siguiente
         $script:ProcesoWinget = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') `
             -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $codificado" `
             -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $script:InicioRegistroWinget = Get-Date
         $lblEstado.Text = 'Registrando App Installer (winget) en segundo plano...'
         $timerWinget.Start()
-        Escribir-Log 'Winget no disponible. Registro de App Installer lanzado en segundo plano.'
+        Escribir-Log "Registro de App Installer lanzado en segundo plano (via $Estrategia)."
     } catch {
         Escribir-Log "No se pudo lanzar el registro de App Installer: $($_.Exception.Message)"
     }
@@ -113,7 +194,33 @@ function Lanzar-RegistroWinget {
 $timerWinget.Add_Tick({
     if ($null -eq $script:ProcesoWinget) { $timerWinget.Stop(); return }
     $script:ProcesoWinget.Refresh()
-    if (-not $script:ProcesoWinget.HasExited) { return }
+    if (-not $script:ProcesoWinget.HasExited) {
+        # Progreso visible y tope de 3 minutos para no quedar atascados.
+        $transcurrido = [int]((Get-Date) - $script:InicioRegistroWinget).TotalSeconds
+        if ($transcurrido -gt 180) {
+            try { $script:ProcesoWinget.Kill() } catch { }
+            $script:ProcesoWinget.Dispose()
+            $script:ProcesoWinget = $null
+            $timerWinget.Stop()
+            Escribir-Log 'El registro de App Installer supero los 3 minutos y fue cancelado.'
+            if ($script:EstrategiaRegistro -eq 'Familia') {
+                # La cola de despliegue esta atascada: se prueba con el manifiesto staged.
+                Lanzar-RegistroWinget 'Manifiesto' $script:SiguientePasoWinget
+            } elseif ($script:SiguientePasoWinget -eq 'SinStore') {
+                Iniciar-InstalacionWingetSinStore
+            } elseif (-not $script:EnCurso) {
+                $lblEstado.Text = 'El registro de winget se ha atascado. Reinicia el equipo o usa "Instalar winget" (Microsoft Store).'
+                [System.Windows.Forms.MessageBox]::Show(
+                    'El registro de App Installer lleva mas de 3 minutos sin terminar y se ha cancelado.' +
+                    "`r`nPuede quedar atascado tras una actualizacion de la Store. Reinicia el equipo e intentalo de nuevo," +
+                    "`r`no usa el boton 'Instalar winget' para instalarlo manualmente desde Microsoft Store.",
+                    'Winget atascado', 'OK', 'Warning') | Out-Null
+            }
+        } elseif (-not $script:EnCurso) {
+            $lblEstado.Text = "Registrando App Installer (winget)... $transcurrido s"
+        }
+        return
+    }
     $codigo = $script:ProcesoWinget.ExitCode
     $script:ProcesoWinget.Dispose()
     $script:ProcesoWinget = $null
@@ -123,15 +230,26 @@ $timerWinget.Add_Tick({
     if ($disponible) {
         Escribir-Log 'App Installer (winget) registrado.'
         $lblEstado.Text = 'App Installer (winget) preparado.'
+        [System.Windows.Forms.MessageBox]::Show(
+            'App Installer (winget) ya esta preparado. Ya puedes instalar programas.',
+            'Winget preparado', 'OK', 'Information') | Out-Null
         if (-not $script:EnCurso) { Iniciar-Deteccion 'Tras registrar winget' }
     } else {
-        Escribir-Log "El registro de App Installer termino con codigo $codigo."
-        if (-not $script:EnCurso) { $lblEstado.Text = 'No se pudo preparar winget. Usa el boton "Instalar winget".' }
+        Escribir-Log "El registro de App Installer termino con codigo $codigo. Detalle: RegistroWinget.log"
+        if ($script:EstrategiaRegistro -eq 'Familia') {
+            # La via de familia fallo: se prueba con el manifiesto staged.
+            Lanzar-RegistroWinget 'Manifiesto' $script:SiguientePasoWinget
+        } elseif ($script:SiguientePasoWinget -eq 'SinStore') {
+            Iniciar-InstalacionWingetSinStore
+        } elseif (-not $script:EnCurso) {
+            $lblEstado.Text = 'No se pudo preparar winget. Usa el boton "Instalar winget".'
+        }
     }
 })
 
 # Deteccion rapida al arrancar: el registro de winget, si falta, se lanza en
 # segundo plano al final del arranque (Lanzar-RegistroWinget).
+Actualizar-Winget | Out-Null
 
 # --- Actualizador automatico ---------------------------------------------
 # La version oficial se consulta en la API de GitHub (releases/latest).
@@ -252,6 +370,124 @@ function Iniciar-Comprobacion([string]$Modo) {
     }
 }
 
+# Instalacion de App Installer desde GitHub (sin Store) en segundo plano:
+# la descarga (~300 MB) y el despliegue del paquete tardan, asi que corren
+# en un runspace aparte y la interfaz muestra el tiempo transcurrido.
+$guionWingetSinStore = {
+    param($d)
+    function Nota([string]$m) {
+        try {
+            Add-Content -LiteralPath $d.Log -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8
+        } catch { }
+    }
+    $version = 'v1.30.320'
+    $base = "https://github.com/microsoft/winget-cli/releases/download/$version"
+    $carpeta = Join-Path ([IO.Path]::GetTempPath()) 'InstaladorWinget'
+    try {
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+        New-Item -ItemType Directory -Path $carpeta -Force | Out-Null
+        $bundle = Join-Path $carpeta 'DesktopAppInstaller.msixbundle'
+        $depsZip = Join-Path $carpeta 'Dependencies.zip'
+        $deps = Join-Path $carpeta 'deps'
+
+        Nota 'Descargando App Installer desde GitHub (sin Store).'
+        $cliente = New-Object System.Net.WebClient
+        $cliente.Headers.Add('User-Agent', 'FGTech-Instalador-Actualizador')
+        try {
+            if (-not (Test-Path -LiteralPath $bundle) -or (Get-Item -LiteralPath $bundle).Length -lt 100MB) {
+                $cliente.DownloadFile("$base/Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle", $bundle)
+            }
+            if (-not (Test-Path -LiteralPath $depsZip) -or (Get-Item -LiteralPath $depsZip).Length -lt 50MB) {
+                $cliente.DownloadFile("$base/DesktopAppInstaller_Dependencies.zip", $depsZip)
+            }
+        } finally { $cliente.Dispose() }
+        Nota 'Descarga terminada.'
+
+        if (Test-Path -LiteralPath $deps) { Remove-Item -LiteralPath $deps -Recurse -Force }
+        Expand-Archive -LiteralPath $depsZip -DestinationPath $deps -Force
+        Nota 'Instalando dependencias de App Installer.'
+        $rutaDeps = Join-Path $deps 'x64'
+        if (Test-Path -LiteralPath $rutaDeps) {
+            Get-ChildItem -LiteralPath $rutaDeps -Filter *.appx -ErrorAction SilentlyContinue |
+                ForEach-Object { Add-AppxPackage -Path $_.FullName -ErrorAction SilentlyContinue }
+        }
+
+        Nota 'Instalando el paquete de App Installer.'
+        Add-AppxPackage -Path $bundle -ErrorAction Stop
+        Nota 'App Installer instalado desde GitHub (sin Store).'
+        return @{ Exito = $true; Mensaje = '' }
+    } catch {
+        Nota ('ERROR al instalar winget desde GitHub: ' + ($_ | Out-String).Trim())
+        return @{ Exito = $false; Mensaje = ($_ | Out-String).Trim() }
+    } finally {
+        Remove-Item -LiteralPath $carpeta -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$script:EstadoInstalWinget = @{ EnCurso = $false }
+$script:MotorInstalWinget = $null
+$script:TrabajoInstalWinget = $null
+$script:InicioInstalWinget = Get-Date
+$timerInstalacionWinget = New-Object System.Windows.Forms.Timer
+$timerInstalacionWinget.Interval = 1000
+
+function Iniciar-InstalacionWingetSinStore {
+    if ($script:EstadoInstalWinget.EnCurso) { return }
+    $script:EstadoInstalWinget.EnCurso = $true
+    $lblEstado.Text = 'Instalando App Installer (winget) desde GitHub (sin Store)...'
+    Escribir-Log 'Instalacion de App Installer desde GitHub (sin Store) iniciada.'
+    $datos = @{ Log = $LogGeneral }
+    $script:MotorInstalWinget = [powershell]::Create()
+    $script:TrabajoInstalWinget = $script:MotorInstalWinget.AddScript($guionWingetSinStore).AddArgument($datos).BeginInvoke()
+    $script:InicioInstalWinget = Get-Date
+    $timerInstalacionWinget.Start()
+}
+
+$timerInstalacionWinget.Add_Tick({
+    if (-not $script:TrabajoInstalWinget) { $timerInstalacionWinget.Stop(); return }
+    if (-not $script:TrabajoInstalWinget.IsCompleted) {
+        $transcurrido = [int]((Get-Date) - $script:InicioInstalWinget).TotalSeconds
+        if ($transcurrido -gt 1200) {
+            $timerInstalacionWinget.Stop()
+            $script:MotorInstalWinget.Stop()
+            $script:MotorInstalWinget.Dispose()
+            $script:MotorInstalWinget = $null
+            $script:TrabajoInstalWinget = $null
+            $script:EstadoInstalWinget.EnCurso = $false
+            $lblEstado.Text = 'La instalacion sin Store ha tardado demasiado y se ha cancelado. Revisa el log.'
+            Escribir-Log 'La instalacion de App Installer sin Store supero el tiempo maximo y fue cancelada.'
+        } else {
+            $lblEstado.Text = "Instalando App Installer (winget) sin Store... $transcurrido s"
+        }
+        return
+    }
+    $timerInstalacionWinget.Stop()
+    $resultado = $null
+    try {
+        $salida = $script:MotorInstalWinget.EndInvoke($script:TrabajoInstalWinget)
+        if ($salida -and $salida.Count -gt 0) { $resultado = $salida[0] }
+    } catch {
+        Escribir-Log "ERROR en la instalacion sin Store: $($_.Exception.Message)"
+    } finally {
+        $script:MotorInstalWinget.Dispose()
+        $script:MotorInstalWinget = $null
+        $script:TrabajoInstalWinget = $null
+        $script:EstadoInstalWinget.EnCurso = $false
+    }
+    if ($resultado -and $resultado.Exito -and (Actualizar-Winget)) {
+        $lblEstado.Text = 'App Installer (winget) preparado.'
+        [System.Windows.Forms.MessageBox]::Show('App Installer (winget) ya esta preparado. Ya puedes instalar programas.', 'Winget preparado', 'OK', 'Information') | Out-Null
+        if (-not $script:EnCurso) { Iniciar-Deteccion 'Tras instalar winget sin Store' }
+    } else {
+        $lblEstado.Text = 'No se pudo preparar winget ni desde GitHub. Usa el boton "Instalar winget".'
+        if ($resultado -and $resultado.Mensaje) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "No se pudo instalar winget desde GitHub.`r`n$($resultado.Mensaje)",
+                'Winget', 'OK', 'Warning') | Out-Null
+        }
+    }
+})
+
 function Instalar-Actualizacion($Info) {
     if ($script:EnCurso) {
         [System.Windows.Forms.MessageBox]::Show('Hay una instalacion en curso. Espera a que termine.', 'Actualizador', 'OK', 'Warning') | Out-Null
@@ -341,7 +577,10 @@ $script:ClienteVersion.add_DownloadStringCompleted({
 # Deteccion de aplicaciones instaladas en segundo plano: la consulta a winget
 # y las caracteristicas de Windows tardan mucho, asi que se ejecutan en un
 # runspace aparte y la interfaz sondea el resultado con un temporizador.
-foreach ($app in $Catalogo) { $app | Add-Member -NotePropertyName Instalado -NotePropertyValue $false -Force }
+foreach ($app in $Catalogo) {
+    $app | Add-Member -NotePropertyName Instalado -NotePropertyValue $false -Force
+    $app | Add-Member -NotePropertyName NecesitaActualizacion -NotePropertyValue $false -Force
+}
 
 $guionDeteccion = {
     param($d)
@@ -402,7 +641,24 @@ $guionDeteccion = {
         }
         $estados[$a.Id] = $instalado
     }
-    return $estados
+
+    # Actualizaciones disponibles: winget upgrade lista los Ids con version nueva.
+    $actualizables = @{}
+    foreach ($a in $d.Catalogo) { $actualizables[$a.Id] = $false }
+    if ($d.Winget) {
+        try {
+            $mejoras = (& $d.Winget upgrade --source winget --accept-source-agreements --disable-interactivity 2>&1 | Out-String)
+            foreach ($a in $d.Catalogo) {
+                if ($a.Especial) { continue }
+                $patronId = '(?<!\S)' + [regex]::Escape($a.Id) + '(?!\S)'
+                if ($mejoras -match $patronId) { $actualizables[$a.Id] = $true }
+            }
+        } catch {
+            Escribir "ADVERTENCIA al consultar winget upgrade: $($_.Exception.Message)"
+        }
+    }
+
+    return @($estados, $actualizables)
 }
 
 $script:EstadoDeteccion = @{ EnCurso = $false }
@@ -412,11 +668,23 @@ $script:InicioDeteccion = Get-Date
 $timerDeteccion = New-Object System.Windows.Forms.Timer
 $timerDeteccion.Interval = 700
 
+# Mini spinner de texto para el contador mientras se detecta en segundo plano.
+$script:CuadrosSpinner = @('|', '/', '-', '\')
+$script:IndiceSpinner = 0
+$timerSpinner = New-Object System.Windows.Forms.Timer
+$timerSpinner.Interval = 150
+$timerSpinner.Add_Tick({
+    $script:IndiceSpinner = ($script:IndiceSpinner + 1) % $script:CuadrosSpinner.Count
+    if ($script:EstadoDeteccion.EnCurso) { Actualizar-Contador }
+})
+
 function Iniciar-Deteccion([string]$Origen) {
     if ($script:EstadoDeteccion.EnCurso -or $script:EnCurso) { return }
     $script:EstadoDeteccion.EnCurso = $true
     $btnActualizar.Enabled = $false
     $lblEstado.Text = 'Comprobando aplicaciones instaladas (en segundo plano)...'
+    Actualizar-Contador
+    $timerSpinner.Start()
     Escribir-Log "Deteccion de aplicaciones iniciada ($Origen)."
     $datos = @{
         Catalogo = @($Catalogo | Select-Object Id, Especial, Patron)
@@ -442,6 +710,7 @@ $timerDeteccion.Add_Tick({
             if (-not $script:EnCurso) { $btnActualizar.Enabled = $true }
             $lblEstado.Text = 'La deteccion ha tardado demasiado y se ha cancelado. Reintenta mas tarde.'
             Escribir-Log 'La deteccion de aplicaciones supero el tiempo maximo y fue cancelada.'
+            Actualizar-Contador
         }
         return
     }
@@ -460,13 +729,21 @@ $timerDeteccion.Add_Tick({
         if (-not $script:EnCurso) { $btnActualizar.Enabled = $true }
     }
     if ($estados) {
+        $mejoras = if ($salida -and $salida.Count -gt 1) { $salida[1] } else { $null }
         foreach ($app in $Catalogo) {
             if ($estados.ContainsKey($app.Id)) { $app.Instalado = [bool]$estados[$app.Id] }
+            $app.NecesitaActualizacion = ($mejoras -and $mejoras.ContainsKey($app.Id) -and [bool]$mejoras[$app.Id])
         }
         Repintar-Listas
-        $lblEstado.Text = if ($WingetExe) { 'Deteccion actualizada. winget esta disponible.' } else { 'Deteccion actualizada. Instala App Installer para usar winget.' }
+        $conMejoras = @($Catalogo | Where-Object { $_.NecesitaActualizacion }).Count
+        $lblEstado.Text = if ($WingetExe) {
+            "Deteccion actualizada ($conMejoras con actualizacion disponible)."
+        } else {
+            'Deteccion actualizada. Instala App Installer para usar winget.'
+        }
     } else {
         $lblEstado.Text = 'La deteccion no se pudo completar. Pulsa "Actualizar deteccion" para reintentar.'
+        Actualizar-Contador
     }
 })
 
@@ -484,7 +761,7 @@ $lblTitulo.SetBounds(18, 12, 790, 30)
 $form.Controls.Add($lblTitulo)
 
 $lblInfo = New-Object System.Windows.Forms.Label
-$lblInfo.Text = 'Los programas ya instalados apareceran marcados como [INSTALADO].'
+$lblInfo.Text = 'Los programas ya instalados apareceran marcados como [INSTALADO] y los con version nueva como [ACTUALIZACION DISPONIBLE].'
 $lblInfo.SetBounds(20, 48, 800, 25)
 $form.Controls.Add($lblInfo)
 
@@ -593,7 +870,12 @@ function Repintar-Listas {
         foreach ($item in $lista.CheckedItems) { $seleccionados[$item.Id] = $true }
         $lista.Items.Clear()
         foreach ($app in ($Catalogo | Where-Object Categoria -eq $categoria)) {
-            $etiqueta = if ($app.Instalado) { "$($app.Nombre)    [INSTALADO]" } else { $app.Nombre }
+            $etiqueta = $app.Nombre
+            if ($app.NecesitaActualizacion) {
+                $etiqueta = "$($app.Nombre)    [INSTALADO] [ACTUALIZACION DISPONIBLE]"
+            } elseif ($app.Instalado) {
+                $etiqueta = "$($app.Nombre)    [INSTALADO]"
+            }
             $elemento = [pscustomobject]@{ Nombre=$etiqueta; Id=$app.Id; App=$app }
             $indice = $lista.Items.Add($elemento)
             if ($seleccionados.ContainsKey($app.Id)) { $lista.SetItemChecked($indice, $true) }
@@ -613,15 +895,23 @@ function Obtener-Seleccionados {
 
 function Actualizar-Contador {
     $seleccionados = @(Obtener-Seleccionados)
-    $pendientes = @($seleccionados | Where-Object { -not $_.Instalado })
-    $lblSeleccion.Text = "Seleccionados: $($seleccionados.Count) | Sin instalar: $($pendientes.Count) | Total catalogo: $($Catalogo.Count)"
+    $instaladas = @($Catalogo | Where-Object { $_.Instalado }).Count
+    $sinInstalar = $Catalogo.Count - $instaladas
+    $actualizables = @($Catalogo | Where-Object { $_.NecesitaActualizacion }).Count
+    $texto = ("Seleccionados: {0} | Instaladas: {1} | Sin instalar: {2} | Actualizaciones disponibles: {3} | Total catalogo: {4}" -f `
+        $seleccionados.Count, $instaladas, $sinInstalar, $actualizables, $Catalogo.Count)
+    # Mientras la deteccion corre en segundo plano, recuentos provisionales y spinner girando.
+    if ($script:EstadoDeteccion.EnCurso) { $texto = "$texto  $($script:CuadrosSpinner[$script:IndiceSpinner])" }
+    $lblSeleccion.Text = $texto
 }
 
 function Marcar-Todos([bool]$Seleccionar) {
     foreach ($categoria in $Categorias) {
         $lista = $Listas[$categoria]
         for ($i = 0; $i -lt $lista.Items.Count; $i++) {
-            $lista.SetItemChecked($i, ($Seleccionar -and -not $lista.Items[$i].App.Instalado))
+            $item = $lista.Items[$i].App
+            $marcar = $Seleccionar -and ((-not $item.Instalado) -or $item.NecesitaActualizacion)
+            $lista.SetItemChecked($i, $marcar)
         }
     }
     Actualizar-Contador
@@ -745,6 +1035,7 @@ $timer.Add_Tick({
         if ($codigo -eq 0 -or $codigo -eq 3010) {
             Escribir-Log "OK: $($script:AppActual.Nombre)"
             $script:AppActual.Instalado = $true
+            $script:AppActual.NecesitaActualizacion = $false
         } else {
             $detalle = ''
             if (Test-Path -LiteralPath $script:ErrorActual) {
@@ -804,7 +1095,7 @@ $btnActualizar.Add_Click({
         Iniciar-Deteccion 'Manual'
     } else {
         $lblEstado.Text = 'winget no esta disponible. Registrando App Installer en segundo plano...'
-        Lanzar-RegistroWinget
+        Lanzar-RegistroWinget 'Familia' 'SinStore'
     }
 })
 $btnLogs.Add_Click({ Start-Process explorer.exe -ArgumentList ('"' + $RutaLogs + '"') })
@@ -814,17 +1105,47 @@ $btnCerrar.Add_Click({ $form.Close() })
 $btnInstalar.Add_Click({
     if ($script:EnCurso) { return }
     $seleccionados = @(Obtener-Seleccionados)
-    $pendientes = @($seleccionados | Where-Object { -not $_.Instalado })
+    $pendientes = @($seleccionados | Where-Object { (-not $_.Instalado) -or $_.NecesitaActualizacion })
     if ($pendientes.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('No hay programas pendientes de instalar.', 'Informacion') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show('No hay programas pendientes de instalar o actualizar.', 'Informacion') | Out-Null
         return
     }
-    if (-not $WingetExe -and @($pendientes | Where-Object { -not $_.Especial }).Count -gt 0) {
-        [System.Windows.Forms.MessageBox]::Show('No se encuentra winget.exe. Comprueba que App Installer esta instalado.', 'Winget no disponible') | Out-Null
+    $wingetOk = Actualizar-Winget
+    $btnWinget.Visible = -not $wingetOk
+    if (-not $wingetOk -and @($pendientes | Where-Object { -not $_.Especial }).Count -gt 0) {
+        $registrando = $false
+        if ($script:ProcesoWinget) {
+            $script:ProcesoWinget.Refresh()
+            $registrando = -not $script:ProcesoWinget.HasExited
+        }
+        if ($registrando) {
+            $transcurrido = [int]((Get-Date) - $script:InicioRegistroWinget).TotalSeconds
+            $esperar = [System.Windows.Forms.MessageBox]::Show(
+                "App Installer (winget) se esta registrando en segundo plano ($transcurrido s)." +
+                "`r`nPuede tardar varios minutos si la Store acaba de actualizar el paquete." +
+                "`r`n`r`n¿Si = seguir esperando (recomendado)? / ¿No = abrir Microsoft Store para instalarlo a mano?",
+                'Winget preparandose', 'YesNo', 'Information')
+            if ($esperar -ne [System.Windows.Forms.DialogResult]::Yes) {
+                try {
+                    Start-Process 'ms-windows-store://pdp/?ProductId=9NBLGGH4NNS1' -ErrorAction Stop
+                    $lblEstado.Text = 'Abierta la ficha de App Installer en Microsoft Store. Instalalo/actualizalo y pulsa "Actualizar deteccion".'
+                } catch {
+                    Escribir-Log "ERROR al abrir Microsoft Store desde Instalar seleccionados: $($_.Exception.Message)"
+                }
+            }
+        } else {
+            Lanzar-RegistroWinget 'Familia' 'SinStore'
+            [System.Windows.Forms.MessageBox]::Show(
+                'winget no esta disponible y se ha iniciado su registro en segundo plano (App Installer).' +
+                "`r`nSuele ocurrir porque App Installer se actualizo desde la Store y quedo sin registrar para este usuario." +
+                "`r`nCuando termine se abrira un aviso; entonces vuelve a pulsar Instalar seleccionados." +
+                "`r`nSi aun asi sigue fallando, reinicia el equipo.",
+                'Winget no disponible', 'OK', 'Warning') | Out-Null
+        }
         return
     }
     $confirmar = [System.Windows.Forms.MessageBox]::Show(
-        "Se instalaran $($pendientes.Count) programas. Algunos pueden requerir reinicio o interaccion adicional. ¿Continuar?",
+        "Se instalaran o actualizaran $($pendientes.Count) programas. Algunos pueden requerir reinicio o interaccion adicional. ¿Continuar?",
         'Confirmar instalacion', 'YesNo', 'Question'
     )
     if ($confirmar -ne [System.Windows.Forms.DialogResult]::Yes) { return }
@@ -854,16 +1175,23 @@ $form.Add_FormClosing({
 Escribir-Log 'Aplicacion iniciada.'
 Repintar-Listas
 Iniciar-Deteccion 'Arranque'
-if (-not $WingetExe) { Lanzar-RegistroWinget }
+if (-not $WingetExe) { Lanzar-RegistroWinget 'Familia' 'SinStore' }
 # Comprobacion silenciosa al arrancar: si hay version nueva, avisa en el pie.
 Iniciar-Comprobacion 'Silenciosa'
 [void]$form.ShowDialog()
 $timer.Dispose()
 $timerWinget.Dispose()
 $timerDeteccion.Dispose()
+$timerSpinner.Dispose()
+$timerInstalacionWinget.Dispose()
 if ($script:MotorDeteccion) {
     $script:MotorDeteccion.Stop()
     $script:MotorDeteccion.Dispose()
     $script:MotorDeteccion = $null
+}
+if ($script:MotorInstalWinget) {
+    $script:MotorInstalWinget.Stop()
+    $script:MotorInstalWinget.Dispose()
+    $script:MotorInstalWinget = $null
 }
 $form.Dispose()
