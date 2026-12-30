@@ -67,6 +67,11 @@ $Catalogo = @(
     [pscustomobject]@{ Nombre='.NET Framework 3.5 (NetFx3)'; Categoria='Frameworks'; Id='WINDOWS_NETFX3'; Perfil=@(); Especial='NetFx35'; Patron='' }
     [pscustomobject]@{ Nombre='Java 8 (Oracle JRE)'; Categoria='Frameworks'; Id='Oracle.JavaRuntimeEnvironment'; Perfil=@(); Especial='' ; Patron='(?i)Java\s*8|Java\(TM\)[^0-9]*\b8\b' }
     [pscustomobject]@{ Nombre='Controles legacy de Visual Basic 6 (SP6)'; Categoria='Frameworks'; Id='WINDOWS_VB6CONTROLES'; Perfil=@(); Especial='VB6Controles'; Patron='' }
+
+    # Categoria 'FG Tech': software propio de la empresa. Para aniadir una app
+    # propia, copia la plantilla siguiente, ajusta Nombre, Id y Patron y dejala
+    # con Categoria='FG Tech': aparecera automaticamente en la interfaz.
+    # [pscustomobject]@{ Nombre='Nombre del programa'; Categoria='FG Tech'; Id='FGTech.Programa'; Perfil=@(); Especial='' ; Patron='Nombre del programa' }
 )
 
 # Orden alfabetico dentro de cada categoria para las listas de la interfaz.
@@ -866,7 +871,7 @@ $tabs.Anchor = 'Top,Bottom,Left,Right'
 $form.Controls.Add($tabs)
 
 $Listas = @{}
-$Categorias = @('Ofimatica','Multimedia','Utilidades','Administracion','Desarrollo','Frameworks')
+$Categorias = @('Ofimatica','Multimedia','Utilidades','Administracion','Desarrollo','Frameworks','FG Tech')
 # Fuente del tick verde (Segoe UI Symbol garantiza el glifo ✔) reutilizada en todas las listas.
 $script:FuenteTick = New-Object System.Drawing.Font('Segoe UI Symbol', 10, [System.Drawing.FontStyle]::Bold)
 
@@ -902,6 +907,20 @@ foreach ($categoria in $Categorias) {
     $lista.Add_Resize({ Ajustar-Columnas $this })
     $tab.Controls.Add($lista)
     $Listas[$categoria] = $lista
+
+    # Categoria todavia sin aplicaciones (de momento 'FG Tech', reservada al
+    # software propio de la empresa): nota centrada sobre la lista vacia para
+    # que no parezca un error. Al aniadir apps con esa categoria al catalogo,
+    # la nota deja de crearse y la lista se muestra con normalidad.
+    if (@($Catalogo | Where-Object { $_.Categoria -eq $categoria }).Count -eq 0) {
+        $notaVacia = New-Object System.Windows.Forms.Label
+        $notaVacia.Text = 'Aun no hay aplicaciones disponibles en esta categoria.'
+        $notaVacia.Dock = 'Fill'
+        $notaVacia.TextAlign = 'MiddleCenter'
+        $notaVacia.ForeColor = [System.Drawing.Color]::DimGray
+        $tab.Controls.Add($notaVacia)
+        $notaVacia.BringToFront()
+    }
 }
 
 $lblSeleccion = New-Object System.Windows.Forms.Label
